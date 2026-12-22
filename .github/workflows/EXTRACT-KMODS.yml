@@ -57,7 +57,7 @@ jobs:
               elif tok == 9:
                   break
           PY
-          unsquashfs -q -d rootfs rootfs.sqfs
+          sudo unsquashfs -q -d rootfs rootfs.sqfs
           ls -d rootfs/lib/modules/*
       - name: Collect modules
         run: |
