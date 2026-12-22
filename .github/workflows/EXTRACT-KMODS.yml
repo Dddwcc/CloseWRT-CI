@@ -1,0 +1,84 @@
+name: EXTRACT-KMODS
+
+on:
+  workflow_dispatch:
+    inputs:
+      TAG:
+        description: 'release tag to extract kmods from'
+        required: true
+        type: string
+
+permissions: write-all
+
+jobs:
+  extract:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq squashfs-tools
+      - name: Download release itb
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work && cd work
+          gh release download "${{ inputs.TAG }}" --repo "$GITHUB_REPOSITORY" --pattern '*tianyi_tyfca1_2p5g-squashfs-sysupgrade*.itb' -O fw.itb
+          ls -la
+      - name: Extract rootfs squashfs
+        run: |
+          cd work
+          python3 - <<'PY'
+          import struct
+          d = open('fw.itb','rb').read()
+          magic, tot, off_s, off_str, off_rsv, ver, lc, sb, sz_str, sz_s = struct.unpack('>10I', d[:40])
+          strs = d[off_str:off_str+sz_str]
+          def ps(o):
+              e = strs.find(b'\0', o); return strs[o:e].decode('utf-8','replace')
+          pos = off_s; end = off_s + sz_s; stack = []
+          while pos < end:
+              tok, = struct.unpack('>I', d[pos:pos+4]); pos += 4
+              if tok == 1:
+                  e = d.find(b'\0', pos); name = d[pos:e].decode('utf-8','replace'); pos = ((e+4)//4)*4
+                  stack.append({'name': name, 'props': {}})
+              elif tok == 2:
+                  node = stack.pop()
+                  full = '/' + '/'.join(n['name'] for n in stack + [node] if n['name'])
+                  pr = node['props']
+                  if full == '/images/rootfs-1' and 'data-position' in pr:
+                      dp = int.from_bytes(pr['data-position'], 'big'); ds = int.from_bytes(pr['data-size'], 'big')
+                      open('rootfs.sqfs','wb').write(d[dp:dp+ds]); print('rootfs', dp, ds)
+              elif tok == 3:
+                  ln, no = struct.unpack('>II', d[pos:pos+8]); pos += 8
+                  nm = ps(no); val = d[pos:pos+ln]; pos = ((pos+ln+3)//4)*4
+                  if stack: stack[-1]['props'][nm] = val
+              elif tok == 4:
+                  continue
+              elif tok == 9:
+                  break
+          PY
+          unsquashfs -q -d rootfs rootfs.sqfs
+          ls -d rootfs/lib/modules/*
+      - name: Collect modules
+        run: |
+          cd work
+          KDIR=$(ls -d rootfs/lib/modules/* | head -1)
+          echo "KDIR=$KDIR"; ls $KDIR | grep -E '^(veth|cls_bpf|act_bpf|nfnetlink_queue|nft_queue)\.ko$' || true
+          mkdir -p kmods
+          for m in veth cls_bpf act_bpf nfnetlink_queue nft_queue; do
+            cp -v "$KDIR/$m.ko" kmods/ || exit 1
+          done
+          tar -czf honk-kmods-kernel-$(basename $KDIR).tar.gz -C kmods .
+          ls -la
+          for f in kmods/*.ko; do echo "== $f"; modinfo -F vermagic "$f" 2>/dev/null || true; done
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd work
+          gh release upload "${{ inputs.TAG }}" honk-kmods-kernel-*.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: honk-kmods
+          path: work/honk-kmods-kernel-*.tar.gz
